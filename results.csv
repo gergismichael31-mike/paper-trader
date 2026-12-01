@@ -18,3 +18,6 @@ date,time,strategy,sym,side,entry,stop,target,R,alerted
 2026-11-30,10:24,TJR,SPY,short,730.74,731.93,729.32,1.19,True
 2026-11-30,10:25,TJR,QQQ,short,655.15,656.99,653.2,-1.0,True
 2026-11-30,13:05,TJR,NVDA,short,151.37,151.81,150.71,1.48,False
+2026-12-01,11:02,PB,SPY,long,738.28,737.47,739.9,-1.0,False
+2026-12-01,11:00,PB,QQQ,long,666.4,665.57,668.05,-1.0,False
+2026-12-01,10:05,TJR,AMZN,long,256.98,254.79,261.1,-1.0,False
