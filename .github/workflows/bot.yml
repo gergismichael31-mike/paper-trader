@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 340
     env:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      ALPACA_KEY: ${{ secrets.ALPACA_KEY }}       # Alpaca PAPER keys: enable the Approve button
+      ALPACA_KEY: ${{ secrets.ALPACA_KEY }}       # Alpaca PAPER keys: enable automatic paper orders
       ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
       PYTHONUNBUFFERED: "1"   # show prints in the live log
     steps:
@@ -48,7 +48,7 @@ jobs:
           if live.trading:  # read-only check: no order is placed
               live.paper_only()  # raises (and alerts) if this is not an Alpaca PAPER account
               a = live.trading.get_account()
-              msg = f"PAPER account {a.account_number} verified, equity ${float(a.equity):,.2f}. Approve buttons are live."
+              msg = f"PAPER account {a.account_number} verified, equity ${float(a.equity):,.2f}. Paper trades place automatically."
               from alpaca.trading.requests import GetOrdersRequest
               from alpaca.trading.enums import QueryOrderStatus
               for o in live.trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, limit=5, nested=True)):

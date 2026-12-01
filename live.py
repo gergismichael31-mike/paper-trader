@@ -1,8 +1,8 @@
 """Live alerts for paper trading. Runs in GitHub Actions (.github/workflows/bot.yml).
-Each alert has an "Approve trade" button. If Alpaca PAPER keys are set (ALPACA_KEY/ALPACA_SECRET),
-tapping it places a bracket order (entry + stop + target) in the Alpaca paper account, which shows in
+If Alpaca PAPER keys are set (ALPACA_KEY/ALPACA_SECRET), every alerted setup is placed automatically
+as a bracket order (entry + stop + target) in the Alpaca paper account, which shows in
 TradingView once Alpaca is connected there. Without keys the bot stays alert-only. Prices come from Yahoo."""
-import csv, json, math, os, secrets, sys, time, urllib.parse, urllib.request
+import csv, math, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import data
@@ -10,16 +10,13 @@ from strategy import find_signal, find_pb, simulate
 
 INDEXES = ["SPY", "QQQ"]
 PB_UNIVERSE = ["NVDA", "AMZN", "TSLA", "META", "AAPL", "MSFT", "AMD", "GOOGL"]  # PB's usual large caps
-ACCOUNT, RISK_PCT = 100_000, 0.01  # TradingView paper default balance; risk 1% per trade
+ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 budget per trade (never more stock than that); risk 1% = $10
 NY = ZoneInfo("America/New_York")
 HERE = os.path.dirname(__file__)
 RESULTS = os.path.join(HERE, "results.csv")
 TOPIC = os.getenv("NTFY_TOPIC")
 if not TOPIC:
     sys.exit("Missing NTFY_TOPIC (.env locally, repo secret in GitHub)")
-APPROVE_TOPIC = f"{TOPIC}-ok"   # the Approve button posts the alert's one-time token here
-APPROVE_PAGE = "https://gergismichael31-mike.github.io/paper-trader/approve.html"  # docs/approve.html
-APPROVE_SECS = 300              # an approval older than 5 min is refused: the setup is stale by then
 
 trading = None
 if data.KEY and data.SECRET:
@@ -27,7 +24,6 @@ if data.KEY and data.SECRET:
     from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest
     from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass
     trading = TradingClient(data.KEY, data.SECRET, paper=True)  # PAPER ONLY - never change this
-pending = {}  # one-time token -> (sym, sig, qty, deadline)
 stale = set()  # (strategy, symbol) setups already logged as too old to alert
 _paper_checked = False
 
@@ -51,14 +47,11 @@ def tv_link(sym):
     return f"https://www.tradingview.com/chart/?symbol={urllib.parse.quote(TV_SYMBOL.get(sym, sym))}"
 
 
-def notify(title, msg, sym=None, token=None):
+def notify(title, msg, sym=None):
     headers = {"Title": title}
     if sym:
         # Tap opens the TradingView app (tested: the app scheme can't jump to a symbol); button opens the chart on the web.
         actions = [f"view, Open app, tradingview://", f"view, {sym} chart (web), {tv_link(sym)}"]
-        if token:
-            # opens a tiny page that posts the approval, then jumps into the TradingView app to watch the trade
-            actions.insert(0, f"view, Approve trade, {APPROVE_PAGE}#{APPROVE_TOPIC}/{token}, clear=true")
         headers.update({"Click": "tradingview://", "Actions": "; ".join(actions)})
     req = urllib.request.Request(f"https://ntfy.sh/{TOPIC}", data=msg.encode(), headers=headers)
     try:
@@ -151,24 +144,13 @@ def scan(start, end, sent, picks):
         if age >= 2:
             msg += f"\n(Setup closed {age:.0f} min ago: check price is still near entry)"
         why = {"long": " (top premarket gainer)", "short": " (top premarket loser)"}.get(side, "") if name == "PB" else ""
-        token = None
-        if trading and qty >= 1:
-            token = secrets.token_hex(8)  # unguessable, single use: only this alert's button can place this order
-            pending[token] = (sym, sig, qty, time.time() + APPROVE_SECS)
-            msg += "\nTap Approve within 5 min to place it (paper)"
+        auto = trading and qty >= 1
+        if auto:
+            msg += "\nPlacing it automatically (paper)"
         print(datetime.now(NY), name, msg)
-        notify(f"{name} setup: {sig['side']} {sym}{why}", msg, sym=sym, token=token)
-
-
-def check_approvals(since):
-    """Place the paper order for any approved token. Unknown or reused tokens are ignored."""
-    url = f"https://ntfy.sh/{APPROVE_TOPIC}/json?poll=1&since={since}"
-    for line in urllib.request.urlopen(url, timeout=10).read().decode().splitlines():
-        ev = json.loads(line)
-        if ev.get("event") == "message" and ev.get("message", "").strip() in pending:
-            place(ev["message"].strip())
-    for tok in [t for t, v in pending.items() if time.time() > v[3]]:
-        pending.pop(tok)  # expired: Approve did nothing in time
+        notify(f"{name} setup: {sig['side']} {sym}{why}", msg, sym=sym)
+        if auto:
+            place(sym, sig, qty)
 
 
 MIN_RR_LEFT = 1.0  # at the moment of placing, the target must still be at least as far away as the stop
@@ -189,10 +171,8 @@ def last_price(sym):
     return float(client.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=sym, feed=DataFeed.IEX))[sym].price)
 
 
-def place(token):
-    sym, sig, qty, deadline = pending.pop(token)
-    if time.time() > deadline:
-        return notify(f"Not placed: {sym}", "Approved too late (over 5 min), setup is stale.")
+def place(sym, sig, qty):
+    """Auto-place a PAPER bracket order for an alerted setup, unless price already ran away from the entry."""
     try:
         paper_only()
         # 2026-11-25: NVDA short alerted at 142.71 filled at 142.38 = the target, so the trade was already over.
@@ -290,13 +270,10 @@ if __name__ == "__main__":
         sys.exit()
     wait_until(start)
     stop_at = (datetime.strptime(end, "%H:%M") + timedelta(minutes=2)).strftime("%H:%M")  # catch the last bar
-    sent, errors, picks, last_min, since = set(), 0, None, None, int(time.time())
-    # keep going past the window while an alert can still be approved
-    while datetime.now(NY).strftime("%H:%M") <= stop_at or pending:
+    sent, errors, picks, last_min = set(), 0, None, None
+    while datetime.now(NY).strftime("%H:%M") <= stop_at:
         time.sleep(5)
         try:
-            if pending:
-                check_approvals(since)
             now = datetime.now(NY)
             if now.strftime("%H:%M") != last_min and now.second >= 3 and now.strftime("%H:%M") <= stop_at:
                 last_min = now.strftime("%H:%M")  # scan once per minute, ~3s after the bar closes
@@ -307,7 +284,7 @@ if __name__ == "__main__":
                                f"{picks.get('long', '-')} (long) / {picks.get('short', '-')} (short) until "
                                f"{datetime.strptime(last_entry, '%H:%M'):%-I:%M %p}."
                                + (f" Early close today ({close})." if close != "16:00" else "")
-                               + (" Approve buttons live." if trading else ""))
+                               + (" Paper trades place automatically." if trading else ""))
                 scan(start, end, sent, picks)
         except Exception as e:
             print("loop error:", e)

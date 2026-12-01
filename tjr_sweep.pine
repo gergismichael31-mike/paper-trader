@@ -4,8 +4,8 @@
 indicator("TJR + PB Setups", overlay = true, max_lines_count = 500, max_labels_count = 500)
 
 lastEntry = input.int(1544, "Last entry time (HHMM, New York)")
-riskUsd   = input.float(1000, "Risk per trade ($)")
-account   = input.float(100000, "Account size ($)")
+riskUsd   = input.float(10, "Risk per trade ($)")
+account   = input.float(1000, "Budget per trade ($)")
 TZ = "America/New_York"
 
 hm     = hour(time, TZ) * 100 + minute(time, TZ)
