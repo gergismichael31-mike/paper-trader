@@ -10,8 +10,8 @@ from strategy import find_signal, find_pb, simulate
 
 INDEXES = ["SPY", "QQQ"]
 PB_UNIVERSE = ["NVDA", "AMZN", "TSLA", "META", "AAPL", "MSFT", "AMD", "GOOGL"]  # PB's usual large caps
-ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 total across open trades (like a real $1,000 cash account); risk 1% = $10
-CASH_ACCOUNT = True  # trade only what a real $1,000 cash account would allow: no shorts (they need margin)
+ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 of buys per day (like a real $1,000 cash account); risk 1% = $10
+CASH_ACCOUNT = True  # trade only what a real $1,000 cash account would allow: no shorts (they need margin), settled cash only
 NY = ZoneInfo("America/New_York")
 HERE = os.path.dirname(__file__)
 RESULTS = os.path.join(HERE, "results.csv")
@@ -179,6 +179,17 @@ def last_price(sym):
     return float(client.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=sym, feed=DataFeed.IEX))[sym].price)
 
 
+def spent_today():
+    """Cash account rule: sale proceeds settle the next business day (T+1), so each day only the settled
+    $1,000 can buy stock; money freed by closing a trade can't be reused until tomorrow."""
+    from alpaca.trading.requests import GetOrdersRequest
+    from alpaca.trading.enums import QueryOrderStatus
+    start = datetime.combine(datetime.now(NY).date(), datetime.min.time(), NY)
+    orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, after=start, nested=True, limit=500))
+    return sum(float(o.filled_qty or 0) * float(o.filled_avg_price or 0) for o in orders if o.side == OrderSide.BUY
+               and o.order_class == OrderClass.BRACKET)
+
+
 def place(name, sym, sig, qty):
     """Auto-place a PAPER bracket order for an alerted setup, unless price already ran away from the entry."""
     try:
@@ -190,11 +201,12 @@ def place(name, sym, sig, qty):
             return notify(f"Skipped: {sym} already moved", f"Price is {price:.2f} now (alert entry {sig['entry']:.2f}, "
                           f"stop {sig['stop']:.2f}, target {sig['target']:.2f}). Only {left:.1f}x reward/risk left, "
                           f"so no order was placed.")
-        used = sum(abs(float(p.market_value)) for p in trading.get_all_positions())
-        qty = min(qty, math.floor((ACCOUNT - used) / price))  # stay within $1,000 total
+        used = spent_today()
+        qty = min(qty, math.floor((ACCOUNT - used) / price))  # stay within today's settled $1,000
         if qty < 1:
-            return notify(f"Skipped: {sym}, budget in use", f"${used:,.0f} of the ${ACCOUNT:,} budget is already in open "
-                          f"trades, not enough for 1 share at {price:.2f}. No order was placed.")
+            return notify(f"Skipped: {sym}, budget used", f"${used:,.0f} of today's ${ACCOUNT:,} was already spent on buys. "
+                          f"In a real cash account, money from a sale settles the next business day, so it can't be "
+                          f"reused today. No order was placed.")
         order = trading.submit_order(MarketOrderRequest(
             symbol=sym, qty=qty, side=OrderSide.SELL if sig["side"] == "short" else OrderSide.BUY,
             time_in_force=TimeInForce.DAY, order_class=OrderClass.BRACKET,
@@ -411,7 +423,7 @@ if __name__ == "__main__":
                                f"{picks.get('long', '-')} (long) / {picks.get('short', '-')} (short) until "
                                f"{datetime.strptime(last_entry, '%H:%M'):%-I:%M %p}."
                                + (f" Early close today ({close})." if close != "16:00" else "")
-                               + (" Paper trades place automatically (longs only, $1,000 total)." if trading else ""))
+                               + (" Paper trades place automatically (cash account rules: longs only, $1,000 of buys per day)." if trading else ""))
                 scan(start, end, sent, picks)
                 report_exits(start, "12:30" if start < "12:30" else None)  # "Made/Lost $" alert per closed trade
         except Exception as e:
