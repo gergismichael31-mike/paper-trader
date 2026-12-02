@@ -61,3 +61,13 @@ print("rr_left ok")
 assert [live.shift("13:00", m) for m in (-16, -5, -3)] == ["12:44", "12:55", "12:57"]
 assert min("15:44", live.shift("13:00", -16)) == "12:44" and "12:30" <= "12:44"
 print("early close ok")
+
+# Money reports (live.day_text / week_text)
+t = lambda sym, pnl, d="2026-12-04", s="TJR": {"sym": sym, "side": "short", "strategy": s, "pnl": pnl, "how": "hit target", "date": d}
+title, body, _ = live.day_text([t("SPY", 4.1), t("QQQ", -3.6)])
+assert title == "Today: made $0.50" and "1 won, 1 lost" in body and "-$3.60" in body, (title, body)
+assert live.day_text([])[0] == "Today: no trades"
+rows = [{**t("SPY", "4.10", "2026-11-30"), "qty": "1"}, {**t("NVDA", "-10.00", "2026-12-04", "PB"), "qty": "7"}]
+title, body, tags = live.week_text(rows)
+assert title == "This week: lost $5.90" and "Mon 11-30: +$4.10" in body and "PB: -$10.00" in body and "Worst: NVDA" in body, body
+print("money reports ok")

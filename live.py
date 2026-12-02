@@ -14,6 +14,8 @@ ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 budget per trade (never more stock tha
 NY = ZoneInfo("America/New_York")
 HERE = os.path.dirname(__file__)
 RESULTS = os.path.join(HERE, "results.csv")
+TRADES = os.path.join(HERE, "trades.csv")  # every closed paper trade, for the daily and weekly money reports
+REPORTED = os.path.join(HERE, ".reported_trades")  # trade alerts already sent by this job (afternoon scan -> scorecard)
 TOPIC = os.getenv("NTFY_TOPIC")
 if not TOPIC:
     sys.exit("Missing NTFY_TOPIC (.env locally, repo secret in GitHub)")
@@ -47,8 +49,10 @@ def tv_link(sym):
     return f"https://www.tradingview.com/chart/?symbol={urllib.parse.quote(TV_SYMBOL.get(sym, sym))}"
 
 
-def notify(title, msg, sym=None):
+def notify(title, msg, sym=None, tags=None):
     headers = {"Title": title}
+    if tags:  # ntfy turns tag names into emoji in the title (headers can't carry emoji themselves)
+        headers["Tags"] = tags
     if sym:
         # Tap opens the TradingView app (tested: the app scheme can't jump to a symbol); button opens the chart on the web.
         actions = [f"view, Open app, tradingview://", f"view, {sym} chart (web), {tv_link(sym)}"]
@@ -150,7 +154,7 @@ def scan(start, end, sent, picks):
         print(datetime.now(NY), name, msg)
         notify(f"{name} setup: {sig['side']} {sym}{why}", msg, sym=sym)
         if auto:
-            place(sym, sig, qty)
+            place(name, sym, sig, qty)
 
 
 MIN_RR_LEFT = 1.0  # at the moment of placing, the target must still be at least as far away as the stop
@@ -171,7 +175,7 @@ def last_price(sym):
     return float(client.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=sym, feed=DataFeed.IEX))[sym].price)
 
 
-def place(sym, sig, qty):
+def place(name, sym, sig, qty):
     """Auto-place a PAPER bracket order for an alerted setup, unless price already ran away from the entry."""
     try:
         paper_only()
@@ -185,6 +189,7 @@ def place(sym, sig, qty):
         order = trading.submit_order(MarketOrderRequest(
             symbol=sym, qty=qty, side=OrderSide.SELL if sig["side"] == "short" else OrderSide.BUY,
             time_in_force=TimeInForce.DAY, order_class=OrderClass.BRACKET,
+            client_order_id=f"{name}-{sym}-{os.urandom(4).hex()}",  # strategy name, read back by closed_trades
             take_profit=TakeProfitRequest(limit_price=round(sig["target"], 2)),
             stop_loss=StopLossRequest(stop_price=round(sig["stop"], 2))))
         notify(f"Order placed: {sig['side']} {qty} {sym}",
@@ -192,6 +197,115 @@ def place(sym, sig, qty):
                f"are attached.\nOrder {order.id}")
     except Exception as e:  # e.g. price already past the stop/target: Alpaca rejects the bracket
         notify(f"Not placed: {sym}", f"Alpaca refused the order: {str(e)[:250]}")
+
+
+def money(x):
+    return f"{'+' if x >= 0 else '-'}${abs(x):,.2f}"
+
+
+def closed_trades(day):
+    """Today's finished paper trades: each filled bracket entry paired with its filled stop/target leg,
+    or with the end-of-day close order (flatten) for that symbol. Trades still open are left out."""
+    from alpaca.trading.requests import GetOrdersRequest
+    from alpaca.trading.enums import QueryOrderStatus
+    start = datetime.combine(day, datetime.min.time(), NY)
+    orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=start,
+                                                 until=start + timedelta(days=1), nested=True, limit=500))
+    closes = [o for o in orders if o.order_class != OrderClass.BRACKET and o.filled_at]
+    trades = []
+    for o in orders:
+        if o.order_class != OrderClass.BRACKET or not o.filled_at:
+            continue
+        out = next((g for g in o.legs or [] if g.filled_at), None)
+        how = ("hit target" if out.type.value == "limit" else "hit stop") if out else "closed at end of day"
+        out = out or next((c for c in sorted(closes, key=lambda c: c.filled_at)
+                           if c.symbol == o.symbol and c.side != o.side and c.filled_at > o.filled_at), None)
+        if not out:
+            continue
+        side = "long" if o.side == OrderSide.BUY else "short"
+        entry, exit_, qty = float(o.filled_avg_price), float(out.filled_avg_price), float(o.filled_qty)
+        tag = (o.client_order_id or "").split("-")[0]
+        trades.append({"id": str(o.id), "date": day.isoformat(), "time": out.filled_at.astimezone(NY).strftime("%H:%M"),
+                       "strategy": tag if tag in ("TJR", "PB") else "", "sym": o.symbol, "side": side, "qty": qty,
+                       "entry": entry, "exit": exit_, "how": how,
+                       "pnl": round((exit_ - entry) * qty * (1 if side == "long" else -1), 2)})
+    return trades
+
+
+def trade_alert(t):
+    won = t["pnl"] >= 0
+    notify(f"{'Made' if won else 'Lost'} ${abs(t['pnl']):,.2f} on {t['sym']}",
+           f"{'💰💰💰 Made money!' if won else '📉 Lost money.'} {t['strategy']} {t['side']} {t['qty']:g} {t['sym']}: "
+           f"in at {t['entry']:.2f}, out at {t['exit']:.2f} ({t['how']}) = {money(t['pnl'])}",
+           tags="moneybag,moneybag,moneybag" if won else "chart_with_downwards_trend")
+
+
+def report_exits(lo, hi=None):
+    """Alert each paper trade that closed at lo <= HH:MM < hi, once. The morning and afternoon jobs run on
+    different machines, so they split the day by exit time; within one job the REPORTED file stops repeats."""
+    if not trading:
+        return
+    seen = set(open(REPORTED).read().split()) if os.path.exists(REPORTED) else set()
+    for t in closed_trades(datetime.now(NY).date()):
+        if t["id"] not in seen and lo <= t["time"] and (hi is None or t["time"] < hi):
+            trade_alert(t)
+            with open(REPORTED, "a") as f:
+                f.write(t["id"] + "\n")
+
+
+def day_text(trades):
+    """(title, body, tags) for the end-of-day money report."""
+    if not trades:
+        return "Today: no trades", "The bot didn't take any trades today.", None
+    total = sum(t["pnl"] for t in trades)
+    wins = sum(t["pnl"] >= 0 for t in trades)
+    lines = [f"{t['sym']} {t['side']} {t['strategy']}: {money(t['pnl'])} ({t['how']})" for t in trades]
+    head = (f"💰 Made {money(total)} today" if total >= 0 else f"📉 Lost {money(total)} today")
+    body = f"{head} from {len(trades)} trade(s): {wins} won, {len(trades) - wins} lost.\n" + "\n".join(lines)
+    return (f"Today: {'made' if total >= 0 else 'lost'} ${abs(total):,.2f}", body,
+            "moneybag" if total >= 0 else "chart_with_downwards_trend")
+
+
+def week_text(rows):
+    """(title, body, tags) for the Friday report, from trades.csv rows of this week."""
+    if not rows:
+        return "This week: no trades", "The bot didn't take any trades this week.", None
+    pnl = [float(r["pnl"]) for r in rows]
+    total, wins = sum(pnl), sum(p >= 0 for p in pnl)
+    days = {}
+    for r in rows:
+        days[r["date"]] = days.get(r["date"], 0) + float(r["pnl"])
+    strat = {}
+    for r in rows:
+        strat[r["strategy"] or "other"] = strat.get(r["strategy"] or "other", 0) + float(r["pnl"])
+    best, worst = max(rows, key=lambda r: float(r["pnl"])), min(rows, key=lambda r: float(r["pnl"]))
+    body = (f"{'💰 Made' if total >= 0 else '📉 Lost'} {money(total)} this week from {len(rows)} trade(s): "
+            f"{wins} won, {len(rows) - wins} lost ({wins / len(rows):.0%} win rate).\n\nBy day:\n"
+            + "\n".join(f"{datetime.strptime(d, '%Y-%m-%d'):%a %m-%d}: {money(v)}" for d, v in sorted(days.items()))
+            + "\n\nBy strategy:\n" + "\n".join(f"{k}: {money(v)}" for k, v in sorted(strat.items()))
+            + f"\n\nBest: {best['sym']} {best['date'][5:]} {money(float(best['pnl']))}"
+            + f"\nWorst: {worst['sym']} {worst['date'][5:]} {money(float(worst['pnl']))}")
+    return (f"This week: {'made' if total >= 0 else 'lost'} ${abs(total):,.2f}", body,
+            "moneybag" if total >= 0 else "chart_with_downwards_trend")
+
+
+def money_reports(today):
+    """End of day: alert trades not yet alerted, save them all to trades.csv, send the day's money report,
+    and on the week's last trading day (Friday, or earlier if Friday is a holiday) the week's report."""
+    if not trading:
+        return
+    report_exits("12:30")  # afternoon exits, incl. the end-of-day closes
+    trades = closed_trades(today)
+    cols = ["date", "time", "strategy", "sym", "side", "qty", "entry", "exit", "how", "pnl"]
+    for t in trades:
+        append(TRADES, cols, [t[c] for c in cols])
+    title, body, tags = day_text(trades)
+    notify(title, body, tags=tags)
+    if all(market_close(today + timedelta(days=d)) is None for d in range(1, 5 - today.weekday())):
+        monday = (today - timedelta(days=today.weekday())).isoformat()
+        rows = [r for r in csv.DictReader(open(TRADES))
+                if monday <= r["date"] <= today.isoformat()] if os.path.exists(TRADES) else []
+        notify(*week_text(rows)[:2], tags=week_text(rows)[2])
 
 
 def flatten():
@@ -219,7 +333,7 @@ def score_day(pnl="", exit_time="15:55"):
                [sig["time"].date(), sig["time"].strftime("%H:%M"), name, sym, sig["side"],
                 round(sig["entry"], 2), round(sig["stop"], 2), round(sig["target"], 2), round(R, 2), alerted])
     head = f"PB picks: {picks.get('long', '-')} (long), {picks.get('short', '-')} (short)"
-    notify("Today's scorecard", head + "\n" + ("\n".join(lines) if lines else "No setups today.") + pnl)
+    notify("Strategy check (what-if)", head + "\n" + ("\n".join(lines) if lines else "No setups today.") + pnl)
     print("scored:", head, lines or "no setups today")
 
 
@@ -262,6 +376,10 @@ if __name__ == "__main__":
         wait_until(shift(close, -5))
         pnl = flatten()
         wait_until(shift(close, -3))
+        try:
+            money_reports(datetime.now(NY).date())
+        except Exception as e:  # the strategy scorecard below must still go out
+            notify("Money report failed", str(e)[:300])
         score_day(pnl, shift(close, -5))
         sys.exit()
     start, end = sys.argv[2], min(sys.argv[3], last_entry)
@@ -286,6 +404,7 @@ if __name__ == "__main__":
                                + (f" Early close today ({close})." if close != "16:00" else "")
                                + (" Paper trades place automatically." if trading else ""))
                 scan(start, end, sent, picks)
+                report_exits(start, "12:30" if start < "12:30" else None)  # "Made/Lost $" alert per closed trade
         except Exception as e:
             print("loop error:", e)
             errors += 1

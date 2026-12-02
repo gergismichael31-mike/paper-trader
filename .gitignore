@@ -5,3 +5,4 @@ logs/
 *.plist
 trades_log.csv
 backtest_results.csv
+.reported_trades
