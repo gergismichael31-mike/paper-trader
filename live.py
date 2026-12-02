@@ -10,7 +10,8 @@ from strategy import find_signal, find_pb, simulate
 
 INDEXES = ["SPY", "QQQ"]
 PB_UNIVERSE = ["NVDA", "AMZN", "TSLA", "META", "AAPL", "MSFT", "AMD", "GOOGL"]  # PB's usual large caps
-ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 budget per trade (never more stock than that); risk 1% = $10
+ACCOUNT, RISK_PCT = 1_000, 0.01  # $1,000 total across open trades (like a real $1,000 cash account); risk 1% = $10
+CASH_ACCOUNT = True  # trade only what a real $1,000 cash account would allow: no shorts (they need margin)
 NY = ZoneInfo("America/New_York")
 HERE = os.path.dirname(__file__)
 RESULTS = os.path.join(HERE, "results.csv")
@@ -149,7 +150,10 @@ def scan(start, end, sent, picks):
             msg += f"\n(Setup closed {age:.0f} min ago: check price is still near entry)"
         why = {"long": " (top premarket gainer)", "short": " (top premarket loser)"}.get(side, "") if name == "PB" else ""
         auto = trading and qty >= 1
-        if auto:
+        if auto and CASH_ACCOUNT and sig["side"] == "short":
+            auto = False
+            msg += "\nNot traded: a real $1,000 cash account can't short (still scored as what-if)"
+        elif auto:
             msg += "\nPlacing it automatically (paper)"
         print(datetime.now(NY), name, msg)
         notify(f"{name} setup: {sig['side']} {sym}{why}", msg, sym=sym)
@@ -186,6 +190,11 @@ def place(name, sym, sig, qty):
             return notify(f"Skipped: {sym} already moved", f"Price is {price:.2f} now (alert entry {sig['entry']:.2f}, "
                           f"stop {sig['stop']:.2f}, target {sig['target']:.2f}). Only {left:.1f}x reward/risk left, "
                           f"so no order was placed.")
+        used = sum(abs(float(p.market_value)) for p in trading.get_all_positions())
+        qty = min(qty, math.floor((ACCOUNT - used) / price))  # stay within $1,000 total
+        if qty < 1:
+            return notify(f"Skipped: {sym}, budget in use", f"${used:,.0f} of the ${ACCOUNT:,} budget is already in open "
+                          f"trades, not enough for 1 share at {price:.2f}. No order was placed.")
         order = trading.submit_order(MarketOrderRequest(
             symbol=sym, qty=qty, side=OrderSide.SELL if sig["side"] == "short" else OrderSide.BUY,
             time_in_force=TimeInForce.DAY, order_class=OrderClass.BRACKET,
@@ -402,7 +411,7 @@ if __name__ == "__main__":
                                f"{picks.get('long', '-')} (long) / {picks.get('short', '-')} (short) until "
                                f"{datetime.strptime(last_entry, '%H:%M'):%-I:%M %p}."
                                + (f" Early close today ({close})." if close != "16:00" else "")
-                               + (" Paper trades place automatically." if trading else ""))
+                               + (" Paper trades place automatically (longs only, $1,000 total)." if trading else ""))
                 scan(start, end, sent, picks)
                 report_exits(start, "12:30" if start < "12:30" else None)  # "Made/Lost $" alert per closed trade
         except Exception as e:
