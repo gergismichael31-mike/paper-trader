@@ -260,7 +260,7 @@ def day_text(trades):
     total = sum(t["pnl"] for t in trades)
     wins = sum(t["pnl"] >= 0 for t in trades)
     lines = [f"{t['sym']} {t['side']} {t['strategy']}: {money(t['pnl'])} ({t['how']})" for t in trades]
-    head = (f"💰 Made {money(total)} today" if total >= 0 else f"📉 Lost {money(total)} today")
+    head = f"{'💰 Made' if total >= 0 else '📉 Lost'} ${abs(total):,.2f} today"
     body = f"{head} from {len(trades)} trade(s): {wins} won, {len(trades) - wins} lost.\n" + "\n".join(lines)
     return (f"Today: {'made' if total >= 0 else 'lost'} ${abs(total):,.2f}", body,
             "moneybag" if total >= 0 else "chart_with_downwards_trend")
@@ -279,7 +279,7 @@ def week_text(rows):
     for r in rows:
         strat[r["strategy"] or "other"] = strat.get(r["strategy"] or "other", 0) + float(r["pnl"])
     best, worst = max(rows, key=lambda r: float(r["pnl"])), min(rows, key=lambda r: float(r["pnl"]))
-    body = (f"{'💰 Made' if total >= 0 else '📉 Lost'} {money(total)} this week from {len(rows)} trade(s): "
+    body = (f"{'💰 Made' if total >= 0 else '📉 Lost'} ${abs(total):,.2f} this week from {len(rows)} trade(s): "
             f"{wins} won, {len(rows) - wins} lost ({wins / len(rows):.0%} win rate).\n\nBy day:\n"
             + "\n".join(f"{datetime.strptime(d, '%Y-%m-%d'):%a %m-%d}: {money(v)}" for d, v in sorted(days.items()))
             + "\n\nBy strategy:\n" + "\n".join(f"{k}: {money(v)}" for k, v in sorted(strat.items()))
