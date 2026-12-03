@@ -1,2 +1,3 @@
 date,time,strategy,sym,side,qty,entry,exit,how,pnl
 2026-12-02,09:56,,NVDA,short,6.0,151.728333,152.29,hit stop,-3.37
+2026-12-03,10:31,TJR,SPY,long,1.0,735.33,736.82,hit target,1.49
