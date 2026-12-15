@@ -3,3 +3,4 @@ date,time,strategy,sym,side,qty,entry,exit,how,pnl
 2026-12-03,10:31,TJR,SPY,long,1.0,735.33,736.82,hit target,1.49
 2026-12-04,09:47,PB,AAPL,long,2.0,349.92,349.485,hit stop,-0.87
 2026-12-10,10:06,PB,META,long,1.0,667.88,663.2,hit stop,-4.68
+2026-12-15,09:47,PB,TSLA,long,2.0,376.86,375.8,hit stop,-2.12
